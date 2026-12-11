@@ -1,0 +1,9 @@
+services:
+  web:
+    build: .
+    ports: ["127.0.0.1:5050:5050"]
+    environment:
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+    volumes:
+      - ./data:/trip/data
+      - ./reservations.db:/trip/reservations.db:ro
