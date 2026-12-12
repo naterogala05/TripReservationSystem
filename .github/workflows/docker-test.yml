@@ -1,0 +1,61 @@
+name: Docker restart test
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/docker-test.yml']
+permissions:
+  contents: read
+jobs:
+  persistence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and start with temporary data
+        run: |
+          python3 - <<'PY'
+          import sqlite3, pathlib
+          with sqlite3.connect('reservations.db') as db:
+              db.executescript(pathlib.Path('schema.sql').read_text())
+              db.execute('INSERT INTO admins VALUES (?,?)', ('demo','test-only'))
+              seats = [(0,2),(0,1),(2,2),(3,0),(4,3),(5,1),(8,2),(9,3),(11,0)]
+              for i,(r,c) in enumerate(seats):
+                  db.execute('INSERT INTO reservations (passengerName,seatRow,seatColumn,eTicketNumber) VALUES (?,?,?,?)',('Demo',r,c,str(i)))
+          PY
+          docker compose up -d --build
+      - name: Book a seat and verify sales after container replacement
+        run: |
+          python3 - <<'PY'
+          import http.cookiejar, re, subprocess, time, urllib.parse, urllib.request
+          base = 'http://127.0.0.1:5050'
+          def get_ready():
+              client = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+              for _ in range(45):
+                  try:
+                      return client, client.open(base+'/reserve', timeout=3).read().decode()
+                  except OSError:
+                      time.sleep(1)
+              raise RuntimeError('Service did not start')
+          def post(path, form, **fields):
+              fields['token'] = re.search('name="token" value="([a-f0-9]+)"',form)[1]
+              return client.open(base+path, urllib.parse.urlencode(fields).encode(), timeout=10).read().decode()
+          client, form = get_ready()
+          assert '39 seats available' in form
+          ticket = post('/reserve', form, first='Test', last='Passenger', row=1, col=1)
+          code = re.search('<h2>([A-F0-9]{12})</h2>',ticket)[1]
+          print('39 open seats at startup. Booked seat 1-1.')
+          subprocess.run(['docker','compose','down'],check=True)
+          subprocess.run(['docker','compose','up','-d'],check=True)
+          client, form = get_ready()
+          assert '38 seats available' in form
+          assert 'already reserved' in post('/reserve',form,first='Other',last='Passenger',row=1,col=1)
+          dashboard = post('/login',form,username='demo',password='test-only')
+          assert code in dashboard and '$800 in sales' in dashboard
+          print('Booking and code persisted. Duplicate refused. 38 open seats, $800 in sales.')
+          PY
+      - if: failure()
+        run: docker compose logs
+      - if: always()
+        run: docker compose down
